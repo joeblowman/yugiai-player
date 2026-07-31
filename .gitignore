@@ -15,6 +15,7 @@ ENV/
 .coverage.*
 htmlcov/
 .coverage.*
+.ruff_cache/
 
 # Build and distribution
 build/
@@ -32,3 +33,14 @@ dist/
 *.log
 tmp/
 temp/
+*.tmp
+*.swp
+
+# Environment files
+.env*
+
+# Explicit Python bytecode
+*.pyc
+
+# Windows OS artifacts
+Thumbs.db

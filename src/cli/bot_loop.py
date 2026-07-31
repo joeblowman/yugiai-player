@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Protocol
+
+from evaluation.default_policy import select_default_action
+from evaluation.ranker import select_best_action
+from models.candidate_action import CandidateAction
+from models.decision_point import DecisionPoint
+from models.game_context import GameContext
+from models.types import DecisionKind, DuelPhase, DuelStatus
+from planning.search import generate_plan
+from protocol.session import ProtocolSession
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_PLANNING_MAX_DEPTH = 2
+_DEFAULT_PLANNING_BUFFER_MS = 50
+_PLANNING_ELIGIBLE_DECISION_KINDS = frozenset(
+    {
+        DecisionKind.MAIN_PHASE_ACTION,
+        DecisionKind.ATTACK_DECLARATION,
+    }
+)
+
+
+class ContextProvider(Protocol):
+    def __call__(self, decision_point: DecisionPoint) -> GameContext:
+        ...
+
+
+@dataclass(slots=True)
+class BotDecisionLoop:
+    session: ProtocolSession
+    planning_max_depth: int = _DEFAULT_PLANNING_MAX_DEPTH
+    planning_buffer_ms: int = _DEFAULT_PLANNING_BUFFER_MS
+
+    def run(
+        self,
+        decision_points: Iterable[DecisionPoint],
+        context_provider: ContextProvider,
+    ) -> list[CandidateAction]:
+        submitted_actions: list[CandidateAction] = []
+        duel_session = self.session.duel_session
+        previous_phase = duel_session.phase
+        joined_logged = False
+
+        def log_join() -> None:
+            logger.info(
+                "joined duel session %s as %s at phase %s",
+                duel_session.session_id,
+                duel_session.seat.value,
+                duel_session.phase.value,
+            )
+
+        def log_phase_change(current_phase: DuelPhase) -> None:
+            logger.info("duel phase changed: %s -> %s", previous_phase.value, current_phase.value)
+
+        def log_terminal_result() -> None:
+            if duel_session.status in {
+                DuelStatus.ENDED_WIN,
+                DuelStatus.ENDED_LOSS,
+                DuelStatus.ENDED_DRAW,
+                DuelStatus.ABORTED,
+            }:
+                logger.info("duel ended with status %s", duel_session.status.value)
+
+        for decision_point in decision_points:
+            if not joined_logged:
+                log_join()
+                joined_logged = True
+
+            context = context_provider(decision_point)
+            if context.decision_point is None:
+                context.bind_decision_point(decision_point)
+            elif context.decision_point is not decision_point:
+                context.decision_point = decision_point
+                decision_point.bind_context(context)
+
+            current_phase = duel_session.phase
+            if current_phase != previous_phase:
+                log_phase_change(current_phase)
+                previous_phase = current_phase
+
+            action = self._choose_action(context, decision_point.deadline)
+            self.session.submit_candidate_action(action)
+            submitted_actions.append(action)
+
+        log_terminal_result()
+
+        return submitted_actions
+
+    def _choose_action(
+        self,
+        context: GameContext,
+        deadline: datetime | None = None,
+    ) -> CandidateAction:
+        planning_time_budget_ms = self._remaining_budget_ms(deadline)
+        legal_actions = self.session.engine.query_legal_actions(context)
+        if not legal_actions:
+            return select_default_action(context)
+
+        evaluated_context = context.with_legal_actions(tuple(legal_actions))
+
+        planned_action = self._select_planned_action(
+            evaluated_context,
+            planning_time_budget_ms=planning_time_budget_ms,
+        )
+        if planned_action is not None:
+            return planned_action
+
+        best_action = select_best_action(evaluated_context)
+        if best_action is not None:
+            return best_action
+
+        return select_default_action(evaluated_context)
+
+    def _select_planned_action(
+        self,
+        context: GameContext,
+        *,
+        planning_time_budget_ms: int,
+    ) -> CandidateAction | None:
+        decision_point = context.decision_point
+        if decision_point is None or decision_point.kind not in _PLANNING_ELIGIBLE_DECISION_KINDS:
+            return None
+
+        if planning_time_budget_ms <= 0:
+            return None
+
+        try:
+            plan = generate_plan(
+                initial_context=context,
+                transition_fn=self._simulate_transition,
+                evaluate_fn=self._evaluate_context,
+                max_depth=self.planning_max_depth,
+                time_budget_ms=planning_time_budget_ms,
+            )
+        except Exception:
+            logger.exception("planner failed; falling back to single-step evaluation")
+            return None
+
+        if not plan.steps:
+            return None
+
+        first_step = plan.steps[0]
+        legal_actions = {action.action_id: action for action in context.legal_actions}
+        return legal_actions.get(first_step.action_id)
+
+    def _remaining_budget_ms(self, deadline: datetime | None) -> int:
+        if deadline is None:
+            return 0
+
+        now = datetime.now(UTC)
+        effective_deadline = (
+            deadline if deadline.tzinfo is not None else deadline.replace(tzinfo=UTC)
+        )
+        remaining_ms = int((effective_deadline - now).total_seconds() * 1000)
+        return max(0, remaining_ms - self.planning_buffer_ms)
+
+    def _simulate_transition(self, context: GameContext, action: CandidateAction) -> GameContext:
+        simulated_context = self.session.engine.fork_context(context)
+        try:
+            simulated_context = self.session.engine.submit_action(action, simulated_context)
+        except Exception:
+            legal_actions = self.session.engine.query_legal_actions(simulated_context)
+            return simulated_context.with_legal_actions(tuple(legal_actions))
+        legal_actions = self.session.engine.query_legal_actions(simulated_context)
+        return simulated_context.with_legal_actions(tuple(legal_actions))
+
+    def _evaluate_context(self, context: GameContext) -> float:
+        best_action = select_best_action(context)
+        if best_action is None:
+            return 0.0
+        return float(best_action.score)
+
+
+def run_bot_decision_loop(
+    session: ProtocolSession,
+    decision_points: Iterable[DecisionPoint],
+    context_provider: ContextProvider,
+) -> list[CandidateAction]:
+    return BotDecisionLoop(session=session).run(decision_points, context_provider)
