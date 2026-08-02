@@ -7,6 +7,7 @@ from models.candidate_action import CandidateAction
 from models.decision_point import DecisionPoint
 from models.duel_session import DuelSession
 from models.game_context import GameContext
+from models.lobby_session import LobbyStatus
 from models.types import (
     ActionType,
     DecisionKind,
@@ -81,6 +82,8 @@ def test_full_duel_completes_against_a_scripted_room() -> None:
     client = ScriptedProtocolClient(scripted_room)
     engine = EngineBinding(backend=ScriptedEngineBackend(scripted_room))
     session = ProtocolSession(client=client, engine=engine, duel_session=duel_session)
+    for status in (LobbyStatus.JOINED, LobbyStatus.READY, LobbyStatus.AWAITING_START):
+        duel_session.lobby_session.transition_status(status)
 
     session.connect()
 

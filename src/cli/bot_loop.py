@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Protocol
+from uuid import uuid4
 
+from engine.binding import EngineBinding
 from evaluation.default_policy import select_default_action
 from evaluation.ranker import select_best_action
 from models.candidate_action import CandidateAction
 from models.decision_point import DecisionPoint
+from models.duel_session import DuelSession
 from models.game_context import GameContext
-from models.types import DecisionKind, DuelPhase, DuelStatus
+from models.room_connection_info import RoomConnectionInfo
+from models.types import DecisionKind, DuelPhase, DuelStatus, RoomInfo, Seat
 from planning.search import generate_plan
+from protocol.client import ProtocolClient
 from protocol.session import ProtocolSession
 
 logger = logging.getLogger(__name__)
@@ -30,6 +35,73 @@ _PLANNING_ELIGIBLE_DECISION_KINDS = frozenset(
 class ContextProvider(Protocol):
     def __call__(self, decision_point: DecisionPoint) -> GameContext:
         ...
+
+
+class ClientFactory(Protocol):
+    def __call__(
+        self,
+        *,
+        room_info: RoomConnectionInfo,
+        timeout_seconds: float,
+    ) -> ProtocolClient:
+        ...
+
+
+class SessionFactory(Protocol):
+    def __call__(
+        self,
+        *,
+        client: ProtocolClient,
+        engine: EngineBinding,
+        duel_session: DuelSession,
+    ) -> ProtocolSession:
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class LobbyHandshakeOutcome:
+    """Caller-visible result of one independently constructed lobby connection."""
+
+    session: ProtocolSession
+    failure_reason: str | None
+
+    @property
+    def succeeded(self) -> bool:
+        return self.failure_reason is None
+
+
+def _new_cli_session_id() -> str:
+    return f"cli-{uuid4()}"
+
+
+def initiate_lobby_handshake(
+    connection_info: RoomConnectionInfo,
+    *,
+    timeout_seconds: float,
+    client_factory: ClientFactory = ProtocolClient,
+    engine_factory: Callable[[], EngineBinding] = EngineBinding,
+    session_factory: SessionFactory = ProtocolSession,
+    session_id_factory: Callable[[], str] = _new_cli_session_id,
+) -> LobbyHandshakeOutcome:
+    """Construct an isolated runtime and immediately perform its lobby handshake."""
+    duel_session = DuelSession(
+        session_id=session_id_factory(),
+        room_info=RoomInfo(host=connection_info.host, port=connection_info.port),
+        seat=Seat.PLAYER_1,
+    )
+    client = client_factory(room_info=connection_info, timeout_seconds=timeout_seconds)
+    session = session_factory(
+        client=client,
+        engine=engine_factory(),
+        duel_session=duel_session,
+    )
+
+    session.connect(connection_info)
+
+    return LobbyHandshakeOutcome(
+        session=session,
+        failure_reason=duel_session.lobby_session.failure_reason,
+    )
 
 
 @dataclass(slots=True)

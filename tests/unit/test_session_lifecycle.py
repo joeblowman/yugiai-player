@@ -8,6 +8,7 @@ from models.candidate_action import CandidateAction
 from models.decision_point import DecisionPoint
 from models.duel_session import DuelSession
 from models.game_context import GameContext
+from models.lobby_session import LobbyStatus
 from models.types import ActionType, DecisionKind, DuelPhase, DuelStatus, FieldState, RoomInfo, Seat
 from protocol.session import ProtocolSession
 
@@ -22,9 +23,15 @@ def _make_session(status: DuelStatus = DuelStatus.CONNECTING) -> DuelSession:
     )
 
 
+def _ready_lobby(session: DuelSession) -> None:
+    for status in (LobbyStatus.JOINED, LobbyStatus.READY, LobbyStatus.AWAITING_START):
+        session.lobby_session.transition_status(status)
+
+
 def test_session_lifecycle_connects_then_ends_with_terminal_status() -> None:
     duel_session = _make_session()
     lifecycle = SessionLifecycle(duel_session=duel_session)
+    _ready_lobby(duel_session)
 
     lifecycle.connect()
     lifecycle.end(DuelStatus.ENDED_WIN)
@@ -84,6 +91,7 @@ def test_protocol_session_disconnect_aborts_and_clears_transient_state() -> None
     session = ProtocolSession(
         client=client, engine=EngineBinding(backend=_StubBackend()), duel_session=duel_session
     )
+    _ready_lobby(duel_session)
 
     session.connect()
     session.update_context(

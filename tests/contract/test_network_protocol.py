@@ -197,3 +197,22 @@ def test_protocol_session_submit_sends_exact_framed_ctos_response_bytes(
     session.submit_candidate_action(CandidateAction(action_id="-1", action_type=ActionType.PASS))
 
     assert fake_socket.sent_packets[-1] == struct.pack("<H", 5) + b"\x01" + struct.pack("<i", -1)
+
+
+def test_server_error_reason_decodes_version_mismatch_payload_with_padding() -> None:
+    payload = bytes((5, 0, 0, 0, 41, 0, 11, 0))
+
+    reason = ProtocolSession._server_error_reason(payload)
+
+    assert reason == (
+        "server rejected lobby join: protocol version mismatch "
+        "(server expects client 41.0 core 11.0)"
+    )
+
+
+def test_server_error_reason_decodes_deck_error_payload_with_padding() -> None:
+    payload = bytes((2, 0, 0, 0, 6, 0, 0, 0))
+
+    reason = ProtocolSession._server_error_reason(payload)
+
+    assert reason == "server rejected submitted deck: invalid main deck size"

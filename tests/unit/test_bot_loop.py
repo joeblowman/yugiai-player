@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
-from cli.bot_loop import BotDecisionLoop
+from cli.bot_loop import BotDecisionLoop, initiate_lobby_handshake
 from engine.binding import EngineBinding
 from models.candidate_action import CandidateAction
 from models.decision_point import DecisionPoint
 from models.duel_session import DuelSession
 from models.game_context import GameContext
+from models.room_connection_info import RoomConnectionInfo
 from models.types import (
     ActionType,
     DecisionKind,
@@ -191,3 +194,77 @@ def test_bot_loop_falls_back_to_single_step_when_planner_errors(monkeypatch) -> 
 
     assert len(submitted_actions) == 1
     assert submitted_actions[0].action_id == pass_action.action_id
+
+
+class _HandshakeSession:
+    def __init__(self, *, client: object, engine: object, duel_session: object) -> None:
+        self.client = client
+        self.engine = engine
+        self.duel_session = duel_session
+        self.connected_with: RoomConnectionInfo | None = None
+
+    def connect(self, connection_info: RoomConnectionInfo) -> None:
+        self.connected_with = connection_info
+
+
+def _connection_info(name: str) -> RoomConnectionInfo:
+    return RoomConnectionInfo(
+        host="127.0.0.1",
+        port=7911,
+        room_password="room",
+        protocol_version=4961,
+        display_name=name,
+        deck_selection=f"{name}.ydk",
+    )
+
+
+def test_lobby_handshake_returns_failure_reason() -> None:
+    class AbortingSession(_HandshakeSession):
+        def connect(self, connection_info: RoomConnectionInfo) -> None:
+            super().connect(connection_info)
+            self.duel_session.lobby_session.abort("seat unavailable")
+
+    outcome = initiate_lobby_handshake(
+        _connection_info("failure"),
+        timeout_seconds=1.0,
+        client_factory=lambda **kwargs: kwargs,
+        engine_factory=object,
+        session_factory=AbortingSession,
+        session_id_factory=lambda: "failure-session",
+    )
+
+    assert outcome.succeeded is False
+    assert outcome.failure_reason == "seat unavailable"
+
+
+def test_concurrent_lobby_handshakes_construct_independent_runtime_objects() -> None:
+    barrier = threading.Barrier(2)
+
+    class ConcurrentSession(_HandshakeSession):
+        def connect(self, connection_info: RoomConnectionInfo) -> None:
+            super().connect(connection_info)
+            barrier.wait(timeout=2.5)
+
+    def launch(index: int):
+        return initiate_lobby_handshake(
+            _connection_info(f"seat-{index}"),
+            timeout_seconds=1.0,
+            client_factory=lambda **kwargs: {"index": index, **kwargs},
+            engine_factory=object,
+            session_factory=ConcurrentSession,
+            session_id_factory=lambda: f"session-{index}",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(launch, range(2)))
+
+    first, second = (outcome.session for outcome in outcomes)
+    assert all(outcome.succeeded for outcome in outcomes)
+    assert first is not second
+    assert first.client is not second.client
+    assert first.engine is not second.engine
+    assert first.duel_session is not second.duel_session
+    assert first.duel_session.session_id == "session-0"
+    assert second.duel_session.session_id == "session-1"
+    assert first.connected_with.display_name == "seat-0"
+    assert second.connected_with.display_name == "seat-1"

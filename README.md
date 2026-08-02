@@ -14,17 +14,41 @@
 
 ## Running the bot
 
-Run the CLI against a duel room host and port:
+`yugiai-player` uses WindBot-style `Key=Value` launch arguments.
+
+Connect to an already-hosted room:
 
 ```bash
-python -m src.cli.main --host 127.0.0.1 --port 7911
+python -m src.cli.main \
+   Host=127.0.0.1 Port=7911 HostInfo= Version=13 name="[AI]Bot" Deck="Blue-Eyes"
 ```
 
-The entry point is also available as:
+Use the entry point directly:
 
 ```bash
-yugiai-player --host 127.0.0.1 --port 7911
+yugiai-player Host=127.0.0.1 Port=7911 HostInfo= Version=13 name="[AI]Bot" Deck="Blue-Eyes"
 ```
+
+### Self-host mode (`Host=self`)
+
+Set `Host=self` to make `yugiai-player` launch `edopro-yugiai` in headless host mode, wait for `ROOM_STARTED`, then join `127.0.0.1:<Port>`.
+
+Example:
+
+```bash
+yugiai-player \
+   Host=self Port=7911 Name="[AI] Room" Password= Mode=single BestOf=1 \
+   Version=13 name="[AI]Bot" Deck="Blue-Eyes"
+```
+
+Behavior contract:
+- Required with `Host=self`: `Port`, `Name`, `Version`, `name`, and one of `Deck` or `DeckFile`
+- Optional with `Host=self`: `Password`, `Mode`, `BestOf`, `ConfigFile`, `Hand`, `Chat`
+- On host startup failure (`ERROR` event or early process exit), the CLI exits with a clear failure and does not attempt to connect
+
+Notes:
+- The spawned host command currently uses `--host-headless Name=<Name> Port=<Port> Mode=single BestOf=1` (and `Password` when provided).
+- Set `YUGIAI_EDOPRO_BINARY` to override host binary discovery if needed.
 
 ## Architecture overview
 
