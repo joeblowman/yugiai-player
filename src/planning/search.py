@@ -135,8 +135,10 @@ def _search_depth(
     initial_context: GameContext,
     context_version: int | None,
 ) -> Plan | None:
-    aggregate_scores: dict[str, float] = {}
+    aggregate_scores: dict[str, list[float]] = {}
     aggregate_steps: dict[str, tuple[CandidateAction, ...]] = {}
+    aggregate_best_values: dict[str, float] = {}
+    aggregate_best_action_ids: dict[str, str] = {}
 
     for context in contexts:
         if _time_exceeded(deadline):
@@ -156,21 +158,25 @@ def _search_depth(
             continue
 
         first_action_id = steps[0].action_id if steps else ""
-        aggregate_scores[first_action_id] = aggregate_scores.get(first_action_id, 0.0) + value
-        if first_action_id not in aggregate_steps:
+        aggregate_scores.setdefault(first_action_id, []).append(float(value))
+        existing_best_value = aggregate_best_values.get(first_action_id)
+        if existing_best_value is None or float(value) > existing_best_value:
+            aggregate_best_values[first_action_id] = float(value)
             aggregate_steps[first_action_id] = steps
+            aggregate_best_action_ids[first_action_id] = first_action_id
 
     if not aggregate_scores:
         return None
 
     sampled = len(contexts)
-    best_action_id = max(
-        aggregate_scores, key=lambda action_id: aggregate_scores[action_id] / sampled
+    best_action_id = min(
+        aggregate_scores,
+        key=lambda action_id: (-max(aggregate_scores[action_id]) / sampled, action_id),
     )
-    mean_score = aggregate_scores[best_action_id] / sampled
+    projected_score = max(aggregate_scores[best_action_id])
     return Plan.from_search_output(
         steps=aggregate_steps[best_action_id],
-        projected_score=mean_score,
+        projected_score=projected_score,
         context=initial_context,
         depth_reached=depth,
         context_version=context_version,

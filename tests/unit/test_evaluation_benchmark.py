@@ -8,8 +8,10 @@ from evaluation import scorer
 from evaluation.default_policy import select_default_action
 from evaluation.ranker import select_best_action
 from models.candidate_action import CandidateAction
+from models.decision_point import DecisionPoint
 from models.game_context import GameContext
-from models.types import ActionType, CardRef, FieldState, Seat
+from models.scoring_profile import ScoringProfile
+from models.types import ActionType, CardRef, DecisionKind, FieldState, Seat
 
 
 def _card(
@@ -263,6 +265,36 @@ def test_evaluated_choice_quality_beats_the_legal_default_baseline() -> None:
     assert evaluated_wins == 3
     assert default_wins == 1
     assert evaluated_wins > default_wins
+
+
+def test_scoring_profile_changes_ranking_for_visible_board() -> None:
+    context = GameContext.from_visible_state(
+        self_field=FieldState(),
+        opponent_field=FieldState(
+            monster_zones=(
+                _card(
+                    89631139,
+                    controller=Seat.PLAYER_2,
+                    location="MONSTER",
+                    sequence=0,
+                    name="Blue-Eyes White Dragon",
+                ),
+            )
+        ),
+        legal_actions=(
+            CandidateAction(action_id="pass", action_type=ActionType.PASS),
+            CandidateAction(action_id="summon", action_type=ActionType.SUMMON),
+        ),
+        decision_point=DecisionPoint(kind=DecisionKind.MAIN_PHASE_ACTION),
+    )
+
+    low_bonus_best = select_best_action(context, profile=ScoringProfile(visible_monster_bonus=0.0))
+    high_bonus_best = select_best_action(context, profile=ScoringProfile(visible_monster_bonus=1.0))
+
+    assert low_bonus_best is not None
+    assert high_bonus_best is not None
+    assert low_bonus_best.action_id == "pass"
+    assert high_bonus_best.action_id == "summon"
 
 
 def test_batch_scoring_matches_between_python_and_numba_paths_when_available() -> None:

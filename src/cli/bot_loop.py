@@ -10,11 +10,13 @@ from uuid import uuid4
 from engine.binding import EngineBinding
 from evaluation.default_policy import select_default_action
 from evaluation.ranker import select_best_action
+from common.logging import build_decision_trace, format_action_label, format_decision_trace
 from models.candidate_action import CandidateAction
 from models.decision_point import DecisionPoint
 from models.duel_session import DuelSession
 from models.game_context import GameContext
 from models.room_connection_info import RoomConnectionInfo
+from models.scoring_profile import ScoringProfile
 from models.types import DecisionKind, DuelPhase, DuelStatus, RoomInfo, Seat
 from planning.search import generate_plan
 from protocol.client import ProtocolClient
@@ -109,6 +111,8 @@ class BotDecisionLoop:
     session: ProtocolSession
     planning_max_depth: int = _DEFAULT_PLANNING_MAX_DEPTH
     planning_buffer_ms: int = _DEFAULT_PLANNING_BUFFER_MS
+    scoring_profile: ScoringProfile | None = None
+    model_score_fn: Callable[[GameContext, CandidateAction], float | None] | None = None
 
     def run(
         self,
@@ -182,13 +186,22 @@ class BotDecisionLoop:
             planning_time_budget_ms=planning_time_budget_ms,
         )
         if planned_action is not None:
+            self._log_decision_choice(evaluated_context, planned_action, reason="planned")
             return planned_action
 
-        best_action = select_best_action(evaluated_context)
-        if best_action is not None:
+        best_action = select_best_action(
+            evaluated_context,
+            profile=self._resolve_profile(evaluated_context),
+            model_score_fn=self.model_score_fn,
+        )
+        profile = self._resolve_profile(evaluated_context)
+        if best_action is not None and float(best_action.score) > float(profile.pass_score):
+            self._log_decision_choice(evaluated_context, best_action, reason="scored")
             return best_action
 
-        return select_default_action(evaluated_context)
+        fallback_action = select_default_action(evaluated_context)
+        self._log_decision_choice(evaluated_context, fallback_action, reason="fallback")
+        return fallback_action
 
     def _select_planned_action(
         self,
@@ -218,9 +231,37 @@ class BotDecisionLoop:
         if not plan.steps:
             return None
 
+        best_single_step = select_best_action(
+            context,
+            profile=self._resolve_profile(context),
+            model_score_fn=self.model_score_fn,
+        )
+        best_single_step_score = None
+        if best_single_step is not None:
+            best_single_step_score = float(best_single_step.score)
+        if best_single_step_score is None:
+            return None
+
         first_step = plan.steps[0]
         legal_actions = {action.action_id: action for action in context.legal_actions}
-        return legal_actions.get(first_step.action_id)
+        planned_action = legal_actions.get(first_step.action_id)
+        if planned_action is None:
+            return None
+
+        plan_score = getattr(plan, "projected_score", None)
+        if plan_score is None:
+            return planned_action
+        if float(plan_score) <= best_single_step_score:
+            return None
+        return planned_action
+
+    def _resolve_profile(self, context: GameContext) -> ScoringProfile:
+        decision_point = context.decision_point
+        if decision_point is not None and decision_point.scoring_profile is not None:
+            return decision_point.scoring_profile
+        if self.scoring_profile is not None:
+            return self.scoring_profile
+        return ScoringProfile()
 
     def _remaining_budget_ms(self, deadline: datetime | None) -> int:
         if deadline is None:
@@ -233,6 +274,31 @@ class BotDecisionLoop:
         remaining_ms = int((effective_deadline - now).total_seconds() * 1000)
         return max(0, remaining_ms - self.planning_buffer_ms)
 
+    def _log_decision_choice(
+        self,
+        context: GameContext,
+        action: CandidateAction,
+        *,
+        reason: str,
+    ) -> None:
+        trace = context.decision_point.trace if context.decision_point is not None else None
+        if trace is None:
+            trace = build_decision_trace(
+                action,
+                detail=f"{reason}: {format_action_label(action)}",
+            )
+        else:
+            trace = trace
+
+        logger.info(
+            "decision %s: %s (score=%.2f)",
+            reason,
+            format_action_label(action),
+            float(action.score),
+        )
+        if format_decision_trace(trace):
+            logger.debug("decision trace: %s", format_decision_trace(trace))
+
     def _simulate_transition(self, context: GameContext, action: CandidateAction) -> GameContext:
         simulated_context = self.session.engine.fork_context(context)
         try:
@@ -244,7 +310,11 @@ class BotDecisionLoop:
         return simulated_context.with_legal_actions(tuple(legal_actions))
 
     def _evaluate_context(self, context: GameContext) -> float:
-        best_action = select_best_action(context)
+        best_action = select_best_action(
+            context,
+            profile=self._resolve_profile(context),
+            model_score_fn=self.model_score_fn,
+        )
         if best_action is None:
             return 0.0
         return float(best_action.score)

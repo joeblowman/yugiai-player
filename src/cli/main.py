@@ -5,11 +5,12 @@ import os
 import signal
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from cli.bot_loop import initiate_lobby_handshake
 from cli import host_launcher
 from common.logging import configure_logging
-from config import AppConfig
+from config import AppConfig, is_packaged_runtime, resolve_output_dir, resolve_runtime_dir
 from engine.binding import EngineBinding
 from models.room_connection_info import RoomConnectionInfo
 from models.room_host_config import RoomHostConfig
@@ -117,6 +118,7 @@ def parse_connection_info(argv: Sequence[str] | None = None) -> RoomConnectionIn
     parser = build_parser()
     namespace = parser.parse_args(list(argv) if argv is not None else None)
     values = _parse_launch_arguments(parser, namespace.launch_arguments)
+    values = _normalize_packaged_deck_value(values)
 
     return _build_connection_info_from_values(parser, values)
 
@@ -173,6 +175,66 @@ def _build_self_host_connection_info(
     connect_values["Host"] = "127.0.0.1"
     connect_values["HostInfo"] = values.get("Password", "")
     return _build_connection_info_from_values(parser, connect_values)
+
+
+def _iter_packaged_projectignis_roots() -> tuple[Path, ...]:
+    roots: list[Path] = []
+    runtime_dir = resolve_runtime_dir()
+    output_dir = resolve_output_dir()
+    candidate_bases = [
+        runtime_dir,
+        output_dir,
+        Path(sys.executable).resolve().parent,
+    ]
+
+    for base in candidate_bases:
+        for ancestor in (base, *base.parents[:3]):
+            if ancestor.name.casefold() == "projectignis":
+                roots.append(ancestor)
+            roots.append(ancestor / "ProjectIgnis")
+
+    unique_roots: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in roots:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        unique_roots.append(candidate)
+    return tuple(unique_roots)
+
+
+def _candidate_staged_deck_paths(selection: str) -> tuple[Path, ...]:
+    raw = Path(selection)
+    candidates: list[Path] = []
+    for root in _iter_packaged_projectignis_roots():
+        if raw.suffix:
+            candidates.append(root / "deck" / raw.name)
+            candidates.append(root / raw)
+        else:
+            candidates.append(root / "deck" / f"{selection}.ydk")
+    return tuple(candidates)
+
+
+def _normalize_packaged_deck_value(values: dict[str, str]) -> dict[str, str]:
+    if not is_packaged_runtime():
+        return values
+
+    deck_key = next((key for key in _DECK_ARGUMENTS if key in values), None)
+    if deck_key is None:
+        return values
+
+    selection = values[deck_key].strip()
+    if not selection:
+        return values
+
+    if Path(selection).is_absolute():
+        return values
+
+    for candidate in _candidate_staged_deck_paths(selection):
+        if candidate.is_file():
+            values[deck_key] = str(candidate.resolve())
+            break
+    return values
 
 
 def parse_args(argv: Sequence[str] | None = None) -> RoomConnectionInfo:

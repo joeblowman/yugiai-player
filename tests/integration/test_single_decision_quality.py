@@ -211,6 +211,46 @@ def _run_single_decision_scenario(scenario: DecisionScenario) -> CandidateAction
             ),
             expected_action_id="activate-mirror-force",
         ),
+        DecisionScenario(
+            name="prefers a summon over passing when it improves the board",
+            decision_kind=DecisionKind.MAIN_PHASE_ACTION,
+            self_field=FieldState(
+                hand=(
+                    _card(
+                        10000010,
+                        controller=Seat.PLAYER_1,
+                        location="HAND",
+                        name="Guardian",
+                    ),
+                ),
+                hand_count=1,
+            ),
+            opponent_field=FieldState(
+                monster_zones=(
+                    _card(
+                        89631139,
+                        controller=Seat.PLAYER_2,
+                        location="MONSTER",
+                        sequence=0,
+                        name="Blue-Eyes White Dragon",
+                    ),
+                ),
+            ),
+            legal_actions=(
+                CandidateAction(action_id="pass", action_type=ActionType.PASS),
+                CandidateAction(
+                    action_id="summon-guardian",
+                    action_type=ActionType.SUMMON,
+                    source_card=_card(
+                        10000010,
+                        controller=Seat.PLAYER_1,
+                        location="HAND",
+                        name="Guardian",
+                    ),
+                ),
+            ),
+            expected_action_id="summon-guardian",
+        ),
     ),
     ids=lambda scenario: scenario.name,
 )

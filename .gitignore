@@ -28,6 +28,8 @@ dist/
 .idea/
 .DS_Store
 .github/
+plan/
+specs/
 
 # Logs and temp files
 *.log

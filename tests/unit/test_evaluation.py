@@ -174,6 +174,40 @@ def test_rank_actions_orders_candidates_by_score_and_assigns_ranks() -> None:
     assert [action.rank for action in ranked_actions] == [1, 2]
 
 
+def test_rank_actions_prefers_a_summon_over_pass_when_board_position_is_favorable() -> None:
+    summon_action = CandidateAction(
+        action_id="summon-guardian",
+        action_type=ActionType.SUMMON,
+        source_card=_card(
+            10000010,
+            controller=Seat.PLAYER_1,
+            location="HAND",
+            name="Guardian",
+        ),
+    )
+    pass_action = CandidateAction(action_id="pass", action_type=ActionType.PASS)
+    context = GameContext.from_visible_state(
+        self_field=FieldState(hand=(summon_action.source_card,), hand_count=1),
+        opponent_field=FieldState(
+            monster_zones=(
+                _card(
+                    89631139,
+                    controller=Seat.PLAYER_2,
+                    location="MONSTER",
+                    sequence=0,
+                    name="Blue-Eyes White Dragon",
+                ),
+            ),
+        ),
+        legal_actions=(pass_action, summon_action),
+    )
+
+    ranked_actions = _ranked_actions(context)
+
+    assert [action.action_id for action in ranked_actions] == ["summon-guardian", "pass"]
+    assert ranked_actions[0].score > ranked_actions[1].score
+
+
 def test_select_best_action_returns_none_when_no_scored_candidates_are_available() -> None:
     context = GameContext.from_visible_state(
         self_field=FieldState(),

@@ -52,6 +52,7 @@ def _generate_plan(
     evaluate_fn: Callable[[GameContext], float],
     *,
     max_depth: int,
+    determinized_candidates: tuple[GameContext, ...] | None = None,
 ):
     try:
         search = importlib.import_module("planning.search")
@@ -68,9 +69,16 @@ def _generate_plan(
             transition_fn=transition_fn,
             evaluate_fn=evaluate_fn,
             max_depth=max_depth,
+            determinized_candidates=determinized_candidates,
         )
     except TypeError:
-        return generate_plan(initial_context, transition_fn, evaluate_fn, max_depth=max_depth)
+        return generate_plan(
+            initial_context,
+            transition_fn,
+            evaluate_fn,
+            max_depth=max_depth,
+            determinized_candidates=determinized_candidates,
+        )
 
 
 def _extract_step_action_ids(plan: object) -> tuple[str, ...]:
@@ -260,6 +268,65 @@ def test_generate_plan_prefers_two_step_setup_combo_over_best_single_step() -> N
         "activate-monster-reborn",
     )
     assert _projected_score(plan) > fixture.terminal_scores[id(pressure_terminal)]
+
+
+def test_generate_plan_uses_best_projected_path_for_same_first_action_across_information_set_contexts() -> None:
+    setup = CandidateAction(action_id="setup", action_type=ActionType.ACTIVATE)
+    pass_action = CandidateAction(action_id="pass", action_type=ActionType.PASS)
+    finish_a = CandidateAction(action_id="finish-a", action_type=ActionType.ACTIVATE)
+    finish_b = CandidateAction(action_id="finish-b", action_type=ActionType.ACTIVATE)
+
+    initial_context = GameContext.from_visible_state(
+        self_field=FieldState(hand_count=1),
+        opponent_field=FieldState(hand_count=1),
+        legal_actions=(setup, pass_action),
+    )
+    context_a = GameContext.from_visible_state(
+        self_field=FieldState(hand_count=1),
+        opponent_field=FieldState(hand_count=1),
+        legal_actions=(setup, pass_action),
+    )
+    context_b = GameContext.from_visible_state(
+        self_field=FieldState(hand_count=1),
+        opponent_field=FieldState(hand_count=1),
+        legal_actions=(setup, pass_action),
+    )
+    after_setup_a = GameContext.from_visible_state(
+        self_field=FieldState(hand_count=0),
+        opponent_field=FieldState(hand_count=1),
+        legal_actions=(finish_a, pass_action),
+    )
+    after_setup_b = GameContext.from_visible_state(
+        self_field=FieldState(hand_count=0),
+        opponent_field=FieldState(hand_count=1),
+        legal_actions=(finish_b, pass_action),
+    )
+    terminal_a = GameContext.from_visible_state(self_field=FieldState(), opponent_field=FieldState())
+    terminal_b = GameContext.from_visible_state(self_field=FieldState(), opponent_field=FieldState())
+
+    fixture = _PlanningFixture(
+        transitions={
+            id(context_a): {setup.action_id: after_setup_a, pass_action.action_id: terminal_a},
+            id(context_b): {setup.action_id: after_setup_b, pass_action.action_id: terminal_a},
+            id(after_setup_a): {finish_a.action_id: terminal_a, pass_action.action_id: terminal_a},
+            id(after_setup_b): {finish_b.action_id: terminal_b, pass_action.action_id: terminal_a},
+        },
+        terminal_scores={
+            id(terminal_a): 4.0,
+            id(terminal_b): 9.0,
+        },
+    )
+
+    plan = _generate_plan(
+        initial_context,
+        fixture.transition,
+        fixture.evaluate,
+        max_depth=2,
+        determinized_candidates=(context_a, context_b),
+    )
+
+    assert _extract_step_action_ids(plan) == ("setup", "finish-b")
+    assert _projected_score(plan) == 9.0
 
 
 def test_generate_plan_picks_order_sensitive_two_card_sequence() -> None:

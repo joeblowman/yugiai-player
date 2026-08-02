@@ -14,6 +14,7 @@ from pathlib import Path
 from queue import Empty, Queue
 
 from cli.bot_loop import LobbyHandshakeOutcome, initiate_lobby_handshake
+from config import is_packaged_runtime, resolve_output_dir, resolve_runtime_dir
 from engine.binding import EngineBinding
 from models.room_connection_info import RoomConnectionInfo
 from models.room_host_config import RoomHostConfig
@@ -112,6 +113,38 @@ def _workspace_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _iter_packaged_projectignis_roots() -> tuple[Path, ...]:
+    roots: list[Path] = []
+    candidate_bases = [
+        resolve_runtime_dir(),
+        resolve_output_dir(),
+        Path(sys.executable).resolve().parent,
+    ]
+
+    for base in candidate_bases:
+        for ancestor in (base, *base.parents[:3]):
+            if ancestor.name.casefold() == "projectignis":
+                roots.append(ancestor)
+            roots.append(ancestor / "ProjectIgnis")
+
+    unique_roots: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in roots:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        unique_roots.append(candidate)
+    return tuple(unique_roots)
+
+
+def _packaged_binary_candidates() -> tuple[Path, ...]:
+    candidates: list[Path] = []
+    for root in _iter_packaged_projectignis_roots():
+        candidates.append(root / "ygopro")
+        candidates.append(root / "ygopro.exe")
+    return tuple(candidates)
+
+
 def _resolve_host_binary() -> Path:
     override = os.getenv(_HOST_BINARY_ENV)
     if override:
@@ -121,13 +154,18 @@ def _resolve_host_binary() -> Path:
         raise HostLaunchError(f"{_HOST_BINARY_ENV} points to a non-executable file: {candidate}")
 
     workspace_root = _workspace_root()
-    candidates = (
-        workspace_root / "ProjectIgnis" / "ygopro",
-        workspace_root / "ProjectIgnis" / "ygopro.exe",
-        workspace_root / "edopro-yugiai" / "build" / "ygopro",
-        workspace_root / "edopro-yugiai" / "build" / "ygopro.exe",
-        workspace_root / "edopro-yugiai" / "bin" / "ygopro",
-        workspace_root / "edopro-yugiai" / "bin" / "ygopro.exe",
+    candidates: list[Path] = []
+    if is_packaged_runtime():
+        candidates.extend(_packaged_binary_candidates())
+    candidates.extend(
+        (
+            workspace_root / "ProjectIgnis" / "ygopro",
+            workspace_root / "ProjectIgnis" / "ygopro.exe",
+            workspace_root / "edopro-yugiai" / "build" / "ygopro",
+            workspace_root / "edopro-yugiai" / "build" / "ygopro.exe",
+            workspace_root / "edopro-yugiai" / "bin" / "ygopro",
+            workspace_root / "edopro-yugiai" / "bin" / "ygopro.exe",
+        )
     )
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
@@ -138,9 +176,11 @@ def _resolve_host_binary() -> Path:
         if resolved:
             return Path(resolved)
 
+    rendered_candidates = ", ".join(str(path) for path in candidates)
     raise HostLaunchError(
-        "unable to locate the edopro-yugiai host binary; set "
-        f"{_HOST_BINARY_ENV} or build ProjectIgnis/ygopro"
+        "unable to locate bundled ygopro.exe for self-host startup; set "
+        f"{_HOST_BINARY_ENV}, include ygopro.exe in the frozen ProjectIgnis layout, "
+        f"or build ProjectIgnis/ygopro (searched: {rendered_candidates})"
     )
 
 
@@ -483,7 +523,10 @@ def _start_host_process(config: RoomHostConfig) -> _RunningHostProcess:
         command_preview = " ".join(command)
         raise HostLaunchError(
             "failed to start headless host process: "
-            f"binary={host_binary} error={error} command={command_preview}"
+            "unexpected subprocess startup error; "
+            f"binary={host_binary} error={error} command={command_preview}. "
+            "For frozen bundles, verify ygopro.exe and bundled DLLs (including ocgcore.dll) "
+            "are present together in the packaged runtime layout."
         ) from error
 
     return _RunningHostProcess(process=process, stderr_lines=[])

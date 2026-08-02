@@ -6,14 +6,17 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
 from cli.bot_loop import BotDecisionLoop, initiate_lobby_handshake
+from common.logging import format_action_label
 from engine.binding import EngineBinding
 from models.candidate_action import CandidateAction
 from models.decision_point import DecisionPoint
 from models.duel_session import DuelSession
 from models.game_context import GameContext
 from models.room_connection_info import RoomConnectionInfo
+from models.scoring_profile import ScoringProfile
 from models.types import (
     ActionType,
+    CardRef,
     DecisionKind,
     DuelPhase,
     DuelStatus,
@@ -23,6 +26,25 @@ from models.types import (
     utc_now,
 )
 from protocol.session import ProtocolSession
+
+
+def _card(
+    card_id: int,
+    *,
+    controller: Seat,
+    location: str,
+    sequence: int | None = None,
+    name: str | None = None,
+    face_down: bool = False,
+) -> CardRef:
+    return CardRef(
+        card_id=card_id,
+        controller=controller,
+        location=location,
+        sequence=sequence,
+        name=name,
+        face_down=face_down,
+    )
 
 
 class _StubClient:
@@ -97,6 +119,41 @@ def test_bot_loop_logs_join_phase_change_and_terminal_result(caplog) -> None:
     assert "duel ended with status ENDED_WIN" in caplog.text
 
 
+def test_bot_loop_logs_readable_card_names_and_fallback_behavior(caplog) -> None:
+    session = _make_session(status=DuelStatus.ACTIVE, phase=DuelPhase.MAIN1)
+    loop = BotDecisionLoop(session=session)
+    decision_point = DecisionPoint(
+        kind=DecisionKind.MAIN_PHASE_ACTION,
+        scoring_profile=ScoringProfile(pass_score=0.5),
+    )
+    context = session.update_context(
+        self_field=FieldState(),
+        opponent_field=FieldState(monster_zones=()),
+        legal_actions=(
+            CandidateAction(
+                action_id="activate-mirror-force",
+                action_type=ActionType.ACTIVATE,
+                source_card=_card(
+                    44095762,
+                    controller=Seat.PLAYER_1,
+                    location="SPELL_TRAP",
+                    name="Mirror Force",
+                ),
+            ),
+            CandidateAction(action_id="pass", action_type=ActionType.PASS),
+        ),
+        decision_point=decision_point,
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="cli.bot_loop"):
+        loop._log_decision_choice(context, context.legal_actions[1], reason="fallback")
+
+    assert format_action_label(context.legal_actions[1]) == "pass"
+    assert "decision fallback" in caplog.text
+    assert "Mirror Force" not in caplog.text
+    assert "decision trace" in caplog.text
+
+
 def test_bot_loop_uses_planner_for_multi_step_eligible_decision_within_budget(monkeypatch) -> None:
     session = _make_session(status=DuelStatus.ACTIVE, phase=DuelPhase.MAIN1)
     loop = BotDecisionLoop(session=session)
@@ -164,6 +221,62 @@ def test_bot_loop_falls_back_to_single_step_when_planning_budget_would_be_exceed
 
     assert len(submitted_actions) == 1
     assert submitted_actions[0].action_id == weaker_action.action_id
+
+
+def test_bot_loop_falls_back_to_single_step_when_plan_is_not_better_than_single_step(
+    monkeypatch,
+) -> None:
+    session = _make_session(status=DuelStatus.ACTIVE, phase=DuelPhase.MAIN1)
+    loop = BotDecisionLoop(session=session)
+    planned_action = CandidateAction(action_id="pass", action_type=ActionType.PASS)
+    stronger_single_step_action = CandidateAction(
+        action_id="activate-raigeki",
+        action_type=ActionType.ACTIVATE,
+        source_card=_card(
+            12580477,
+            controller=Seat.PLAYER_1,
+            location="HAND",
+            name="Raigeki",
+        ),
+    )
+    decision_point = DecisionPoint(
+        kind=DecisionKind.MAIN_PHASE_ACTION,
+        deadline=utc_now() + timedelta(seconds=1),
+    )
+
+    def context_provider(current_decision_point: DecisionPoint) -> GameContext:
+        return session.update_context(
+            self_field=FieldState(),
+            opponent_field=FieldState(
+                monster_zones=(
+                    _card(
+                        89631139,
+                        controller=Seat.PLAYER_2,
+                        location="MONSTER",
+                        sequence=0,
+                        name="Blue-Eyes White Dragon",
+                    ),
+                )
+            ),
+            legal_actions=(planned_action, stronger_single_step_action),
+            decision_point=current_decision_point,
+        )
+
+    def fake_generate_plan(*args, **kwargs):
+        del args, kwargs
+
+        class _Plan:
+            steps = (planned_action,)
+            projected_score = -1.0
+
+        return _Plan()
+
+    monkeypatch.setattr("cli.bot_loop.generate_plan", fake_generate_plan)
+
+    submitted_actions = loop.run((decision_point,), context_provider)
+
+    assert len(submitted_actions) == 1
+    assert submitted_actions[0].action_id == stronger_single_step_action.action_id
 
 
 def test_bot_loop_falls_back_to_single_step_when_planner_errors(monkeypatch) -> None:
